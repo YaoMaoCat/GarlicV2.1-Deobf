@@ -1,4 +1,4 @@
-MIT License (applies only to the new files in this repository)
+MIT License
 
 Copyright (c) 2024-2026
 
@@ -28,14 +28,14 @@ This MIT notice covers ONLY the following files in this repository, which
 are the only files actually authored in this repository:
 
 * `README.md`
+* `README_CN.md`
 * `LICENSE`  (this file)
 * `artifacts/decrypt_pkg.py`
 
-Every other file in this repository was written by the SakuraTools
-authors (https://github.com/GzSakura1338/SakuraTools) and is shipped
-here verbatim from their public repository. They remain under whatever
-license SakuraTools releases them under; the MIT notice above does not
-re-license them.
+Every other file in this repository was written by the SakuraTools authors
+(https://github.com/GzSakura1338/SakuraTools) and is shipped here verbatim
+from their public repository. They remain under whatever license SakuraTools
+releases them under; the MIT notice above does not re-license them.
 
 ---
 
