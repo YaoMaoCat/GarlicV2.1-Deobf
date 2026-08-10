@@ -22,8 +22,8 @@ construction.
 main
 ├── print banner (v2.1 | NELauncher)
 ├── parse args (same as V2): --nowait / --wait / --injector /
-│                          --package / --dll / --help
-├── license-key prompt  (sub_140001040)  ← "dasuan666" still required
+│                          --package / --dll / --help   + NEW --no-pause
+├── license-key prompt  (PBKDF2 check in main; see §3)  ← "dasuannb666"
 ├── verify pkg path exists
 ├── verify injector path exists
 ├── "1 / 3 "  license-key step
@@ -44,18 +44,28 @@ main
 └── cleanup
 ```
 
-## 3. The license key (unchanged from V2)
+## 3. The license key (CHANGED in V2.1)
 
-`sub_140001040` does the same `strcmp(L"dasuan666")` check. **The
-"大蒜" (garlic) license key is identical** to V2.
+**V2.1 no longer uses `dasuan666`.** The key is now **`dasuannb666`**
+and it is NOT compared in plain text — it is validated with
+**PBKDF2-HMAC-SHA256** (max 3 attempts, then exit 3).
 
 ```c
-static BOOL prompt_license_key() {
-    wprintf(L"  License: ");
-    fgets(buf, 16, stdin);
-    return wcscmp(buf, L"dasuan666") == 0;
-}
+// V2.1 launcher (sub_140005740 / main), the license check:
+WideCharToMultiByte(CP_UTF8, 0x80, input, -1, utf8, ...);
+BCryptOpenAlgorithmProvider(&hAlg, "SHA256", NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG);
+BCryptDeriveKeyPBKDF2(hAlg, utf8, len - 1, &salt, 0x10, 0x3a980,
+                      &derived, 0x20, 0);      // 240 000 iters, 32 B out
+// salt      = ab 1a 8f d4 cc 93 e0 c8 df 89 01 f5 9f 35 2b 33   (data_140044050)
+// expected  = 57 c7 03 a6 85 dc e0 f7 a3 ea 57 b8 b9 bd 14 3b
+//             95 80 7c f5 0f a8 25 a7 7a 28 42 b8 bb c4 90 69   (data_140044030)
+// success ⇔ PBKDF2("dasuannb666") == expected   (verified)
 ```
+
+This is the V2.1 **anti-cracking hardening**: a plaintext `strcmp`
+is replaced by a slow KDF comparison, so the key cannot be read out
+of the binary and the check cannot be shortcut with a single
+conditional branch.
 
 ## 4. Auth block construction (new code)
 
@@ -67,15 +77,31 @@ __builtin_memset(&buffer, 0, 0x20);
 QueryPerformanceCounter(&performanceCount);
 int64_t rdi_6 = (zx.q(GetCurrentProcessId()) ^ GetTickCount64() << 6) << 0xb ^ performanceCount;
 int64_t rdi_7 = rdi_6 ^ &performanceCount;
-int64_t rax_16 = sub_14000719c(nullptr);          // GetActiveProcessorCount or similar
+int64_t rax_16 = sub_140016ea8(nullptr);          // Unix seconds (see below)
 if (rax_16 < 0) rax_16 = 0;
-uint64_t rcx_16 = zx.q(rax_16.d) << 0x20
-                  | (rdi_7 u>> 0x20 ^ zx.q(rdi_7.d));
+uint64_t rcx_16 = zx.q(rax_16.d) << 0x20          // HIGH 32 bits = unix timestamp
+                  | (rdi_7 u>> 0x20 ^ zx.q(rdi_7.d));   // LOW 32 bits = folded entropy
 
 __builtin_strncpy(&buffer, "UACILRAG", 8);       // magic
-buffer:8 = rcx_16;                              // 8B mixed nonce
+buffer:8 = rcx_16;                              // 8B nonce (see layout below)
 sub_140001fd0(rcx_16, &var_b8);                // 16B hash (obfuscated)
 ```
+
+### Anti-replay timestamp inside the nonce (NEW in V2.1)
+
+`sub_140016ea8` is a **Unix-seconds clock** (GetSystemTimeAsFileTime
+minus the 1601→1970 offset, divided by 10 000 000). Its lower 32 bits
+are stored in the **high 32 bits of the nonce**:
+
+```
+nonce[0..3]  (low 32)  = (entropy >> 32) ^ (entropy & 0xffffffff)
+                         where entropy = QPC ^ tick<<0x11 ^ pid<<0xb ^ &QPC
+nonce[4..7]  (high 32) = Unix seconds (sub_140016ea8)
+```
+
+The DLL's own verifier (see `dll_v21_verifier` note below) recomputes
+the timestamp and rejects any auth block older than **5 seconds** —
+a **replay-protection window** that V2 does not have.
 
 `sub_140001fd0` is the **obfuscated FNV-1a-ish hash**. Its
 decompile is essentially identical to `sub_140001960` in the V2.1
@@ -92,9 +118,10 @@ injector. The 6 KiB function does:
 // inline x86-64 code.
 
 // The actual code executed is a custom 16-byte-output hash over
-// the 8-byte nonce, initialised with state = 0x4061f358_145c8de0
-// and a hard-coded 25-byte "GarlicBridge" string (probably
-// "GarlicBridge-V2.1-XXXX" — the V2.1 build identifier).
+// the 8-byte nonce, initialised with state = 0x4061f358_145c8de0.
+// NOTE: the "GarlicBridge-V2-20260809" constant string is GONE in
+// V2.1 — the hash no longer derives from it (verified: zero hits
+// for "GarlicBridge" in the whole unpacked launcher image).
 ```
 
 The result is a **16-byte hash** (vs V2's 8-byte FNV-1a-64).
@@ -119,19 +146,39 @@ if (CreatePipe(&hReadPipe, &hObject_2, &pipeAttributes, 0)) {
 
 The `bInheritHandle = TRUE` in `SECURITY_ATTRIBUTES` is what allows
 the pipe handle to be inherited by the injector child process. The
-injector then receives the inherited handle as `argv[2]` and uses
-`sub_14000b2cc` (a `CreateFileA("\\.\%u", ...)` wrapper) to recover
-the readable end of the pipe.
+launcher formats the read-end handle as **`%016llX` (16 uppercase
+hex digits)** and passes it as `--auth-handle <hex>`; the injector
+re-parses it with `sub_14000b2cc`, which is
+`__crt_strtox::parse_integer<uint64_t>(..., base=0x10)` — NOT a
+`CreateFileA` wrapper as previously misreported.
+
+The command line is built as:
+`<injector> <pkg-path> --auth-handle <handle-as-16-hex-digits>`.
+
+The pipe read-end handle is also forwarded via the
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (0x20002) attribute
+(`InitializeProcThreadAttributeList` + `UpdateProcThreadAttribute`),
+with `EXTENDED_STARTUPINFO_PRESENT` and the injector's directory as
+the child working directory — all new in V2.1.
 
 ## 6. Difference from V2 launcher
 
 | Step | V2 (`unpacked_GarlicNELauncherV2.exe`) | V2.1 (`unpacked_GarlicNELauncherV2.1.exe`) |
 |------|------------------------------------------|---------------------------------------------|
 | Banner | "v2.0 \| NELauncher" | "v2.1 \| NELauncher" |
+| License key | `dasuan666` (plain `strcmp`) | **`dasuannb666` via PBKDF2-HMAC-SHA256** (240 000 iters, salt `ab1a8f..352b33`) |
 | Auth data sent to injector | 2× 16-hex strings on CLI | 1× 32-byte block via Windows pipe |
+| Auth CLI arg | `--auth-nonce <hex> --auth-token <hex>` | `--auth-handle <pipe-handle-as-16-hex>` |
 | FNV-1a state | 0x14650fb0739d0383 (plain FNV-1a-64) | 0x4061f358_145c8de0 (obfuscated via SEH) |
 | FNV-1a output size | 8 bytes | 16 bytes |
+| "GarlicBridge-V2-20260809" const | present, hashed first | **removed** (0 hits) |
+| nonce | `QPC ^ tick<<0x11 ^ pid<<0x20 ^ &QPC` | `PID<<0xb`, plus 32-bit fold + **unix-sec timestamp in high 32 bits** |
+| Replay protection | none | **5-second window enforced in DLL verifier** |
+| Child spawn | plain CreateProcessW | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (0x20002) + `EXTENDED_STARTUPINFO_PRESENT` + cwd |
+| Extra CLI flag | — | **`--no-pause`** (skip "press any key") |
+| `--dll` handling | separate `--dll` arg | merged into `--package` handling |
+| Progress steps | "1/2/3" steps | "1/2/3" steps (banner changed) |
 | `main` size | 4318 B | 10 607 B |
 
-Everything else (license-key check, EnumWindows for "布吉岛",
-wait-for-25565 poll, etc.) is identical.
+Everything else (EnumWindows for "布吉岛", wait-for-25565 poll,
+SeDebugPrivilege, package existence checks) is identical.

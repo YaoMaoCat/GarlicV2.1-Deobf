@@ -9,9 +9,9 @@ and the proxy DLL recovered from `V2.1/data/GarlicProxy.pkg`.
 | `decryption.md`  | Package format (identical between V2 and V2.1): `GNP2PKG!`, version 2, 100-byte header, AES-256-GCM, AAD layout. |
 | `auth.md`        | FNV-1a session auth (V2: 8-byte FNV-1a-64; V2.1: 16-byte custom hash obfuscated via SEH). |
 | `launcher.md`    | `V2.1/GarlicNELauncherV2.1.exe` overview: license-key check, file-existence, pipe-based auth delivery. |
-| `launcher_v21.md` | V2.1-specific launcher internals: 32-byte auth block via Windows pipe, SEH-obfuscated FNV-1a. |
+| `launcher_v21.md` | V2.1-specific launcher internals: 32-byte auth block via Windows pipe, SEH-obfuscated FNV-1a, **PBKDF2-verified key `dasuannb666`**, anti-replay timestamp, `--no-pause`. |
 | `injector.md`    | `V2.1/data/GarlicInjector.exe` overview: --auth-handle CLI, BCrypt pipeline. |
-| `injector_v21.md` | V2.1-specific injector internals: XOR-obfuscated PBKDF2 password, 32-byte auth block re-verification. |
+| `injector_v21.md` | V2.1-specific injector internals: XOR-obfuscated PBKDF2 password, 32-byte auth block re-verification, Unix-seconds nonce. |
 | `themida.md`     | Themida protection internals: `.themida`/`.boot`/`.SCY` sections, anti-debug, anti-tamper. |
 | `proxy.md`       | Decrypted proxy DLL: HookBridge trampolines, `ClassFileLoadHook` bytecode splice, RelayHandler, BServer on port 25565. |
 | `bserver.md`     | Full B-side Netty server lifecycle. |

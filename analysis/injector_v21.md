@@ -8,7 +8,7 @@
 0x140003DE0  _start
 └── 0x140002160  main                                (5 294 B, complexity 94)
     ├── if argc != 4 || argv[2] != "--auth-handle" → usage, exit 2
-    ├── sub_14000b2cc(argv[3], &lpFileName, 0x10)   // "CreateFileA(\\\\.\\<N>)"
+    ├── sub_14000b2cc(argv[3], &lpFileName, 0x10)   // parse_integer<uint64_t>(base 16)
     ├── GetFileType(lpFileName)                       // must be FILE_TYPE_PIPE
     ├── if not pipe → error, exit 3
     ├── ReadFile(lpFileName, &buffer, 0x20)           // read 32B auth block
@@ -40,27 +40,51 @@
     └── wait_for_proxy_listener(pid)  ← port 0x63DD (25565)
 ```
 
+NOTE: the launcher does NOT check the license key — that lives in
+the launcher only (see `launcher_v21.md`: `dasuannb666` via PBKDF2).
+The "1 / 3" step in the injector is file/pipe existence, not a key.
+
 ## 2. CLI change
 
 V2:   `GarlicInjector.exe <pkg-path> --auth-nonce <hex16> --auth-token <hex16>`
-V2.1: `GarlicInjector.exe <pkg-path> --auth-handle <decimal_handle>`
+V2.1: `GarlicInjector.exe <pkg-path> --auth-handle <hex16>`
 
-The decimal handle is the readable end of the anonymous pipe created
-by the launcher. `sub_14000b2cc` re-opens it via `CreateFileA` and
-the `ReadFile` reads 32 bytes (the auth block).
+The hex value is the read-end of the anonymous pipe created by the
+launcher, formatted with `%016llX`. `sub_14000b2cc` is
+`__crt_strtox::parse_integer<uint64_t>(..., base = 0x10)` — it
+parses the hex string back into a HANDLE value. The `ReadFile`
+then reads 32 bytes (the auth block) straight from the pipe handle.
 
 ## 3. Auth block (32 bytes, read from pipe)
 
 | Offset | Size | Content |
 |--------|------|---------|
 | 0x00   | 8    | `"UACILRAG"` (= "GARLICAU" LE = 0x4741524c49434155) |
-| 0x08   | 8    | mixed nonce (QPC-based) |
+| 0x08   | 8    | nonce: high 32 bits = **Unix seconds** (sub_14000719c), low 32 bits = folded entropy |
 | 0x10   | 16   | hash of nonce (sub_140001960) |
+
+The nonce built by the injector (`sub_140002160`) embeds the current
+Unix-seconds clock in its high 32 bits:
+
+```c
+QueryPerformanceCounter(&performanceCount);
+rdi_6 = (zx.q(GetCurrentProcessId()) ^ GetTickCount64() << 6) << 0xb ^ performanceCount;
+rax_16 = sub_14000719c(nullptr);          // Unix seconds (same impl as launcher/DLL)
+rdi_7  = rdi_6 ^ &performanceCount;
+rcx_16 = zx.q(rax_16.d) << 0x20           // high 32 bits = timestamp
+       | (rdi_7 u>> 0x20 ^ zx.q(rdi_7.d)); // low 32 bits = folded entropy
+```
+
+`sub_14000719c` is byte-for-byte the same Unix-seconds routine as the
+launcher's `sub_140016ea8` and the DLL's `sub_18001dda8`
+(GetSystemTimeAsFileTime, minus 0x19db1ded53e8000, divided by 0x989680).
+This matters because the **DLL verifier rejects any nonce whose
+timestamp is more than 5 seconds old** (replay protection).
 
 `sub_140001db0(&buffer)` verifies:
 1. `*buffer == 0x4741524c49434155` (magic)
 2. `sub_140001960(buffer[1])` → expected hash
-3. byte-wise XOR of expected vs `buffer[0x10..0x1f]` must be 0
+3. byte-wise XOR of expected vs `buffer[0x10..0x1f]` must be 0 (16 B)
 
 ## 4. The XOR-obfuscated PBKDF2 password (new!)
 
@@ -195,11 +219,12 @@ only checked the launcher-sent block).
 
 | Step | V2 (`unpacked_GarlicInjector.exe`) | V2.1 (`unpacked_GarlicInjector.exe`) |
 |------|------------------------------------|-----------------------------------------|
-| CLI | `--auth-nonce <hex> --auth-token <hex>` | `--auth-handle <pipe_handle>` |
+| CLI | `--auth-nonce <hex> --auth-token <hex>` | `--auth-handle <hex16>` |
 | Auth block size | 24 B (8+8+8) | **32 B** (8+8+16) |
 | PBKDF2 password storage | plaintext in `.rdata` | **XOR-obfuscated** (code stubs) |
 | FNV-1a | plain FNV-1a-64 (8B output) | obfuscated FNV-1a-ish (16B output) |
 | Verification passes | once (from launcher) | **twice** (launcher + locally rebuilt) |
+| Replay protection | none | **5-second timestamp window in DLL verifier** |
 | Proxy DLL | identical (byte-for-byte to V2) | **new build** (different SHA-256) |
 
 Everything else (EnumWindows "布吉岛" finder, SeDebugPrivilege,
