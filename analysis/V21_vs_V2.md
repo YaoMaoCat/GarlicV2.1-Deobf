@@ -12,8 +12,8 @@ binaries, both `GarlicNELauncherV2*.exe` launchers, and the resulting
 | Nonce in `pkg`          | `f646f51c...e6` | `2b19b0d9...40` (per-build) |
 | Decrypted DLL SHA-256    | `c3bd4c8a...35` | `802a7f27...ea` (different binary) |
 | **License key**          | **`dasuan666`** (plain `strcmp`) | **`dasuannb666`** (PBKDF2-SHA256, 240 000 iters, salt `ab1a8f..352b33`) |
-| FNV-1a state init        | `0x14650fb0739d0383` | `0x4061f358` + `0x145c8de0` (obfuscated via SEH) |
-| Hash output              | 8 B | **16 B** |
+| Hash algorithm             | FNV-1a-64 (state `0x14650fb0739d0383`, prime `0x100000001b3`) | **SHA-256 truncated to 16 bytes** (standard IV; `0x4061f358`+`0x145c8de0` are input salt constants) |
+| Hash output                | 8 B | **16 B** (first 16 B of SHA-256) |
 | Auth block size          | 24 B (8+8+8) | **32 B** (8+8+16) |
 | Replay protection        | none | **5-second timestamp window in DLL verifier** |
 | CLI to injector          | `--auth-nonce <hex> --auth-token <hex>` | **`--auth-handle <hex16>`** (32 B sent via anonymous pipe) |
@@ -48,7 +48,7 @@ SetHandleInformation(hObject_2, HANDLE_FLAG_INHERIT, 0);
 
 __builtin_strncpy(&buffer, "UACILRAG", 8);   // 8B magic
 buffer:8 = rcx_16;                            // 8B nonce (time-stamped, see §2)
-sub_140001fd0(rcx_16, &var_b8);              // 16B FNV-1a-ish hash
+sub_140001fd0(rcx_16, &var_b8);              // 16B token = SHA-256(nonce) truncated
 
 WriteFile(hObject_2, &buffer, 0x20, ...);     // write 32B auth block to pipe
 
@@ -68,10 +68,11 @@ The launcher then **`WaitForSingleObject`** for the injector to finish,
 reads the injector's stdout (`"  Auth: passed/failed"`) and
 releases the pipe handles.
 
-This change is purely a **packaging tweak** — the underlying
-cryptographic protocol is the same (FNV-1a-style hash + AES-GCM). The
-reason for switching to pipe is to keep the 32-byte hash opaque in
-the command line (which `ps`/`wmic` can scrape on shared hosts).
+This change is purely a **packaging tweak** — the auth protocol
+differs (SHA-256 token instead of FNV-1a, see §2) but AES-GCM pkg
+decryption is unchanged. The reason for switching to pipe is to keep
+the 32-byte auth block opaque in the command line (which
+`ps`/`wmic` can scrape on shared hosts).
 
 ## 2. The 32-byte auth block (vs V2's 24 bytes)
 
@@ -81,13 +82,15 @@ V2.1 auth block layout (32 B):
 |--------|------|---------|
 | 0x00   | 8    | `"UACILRAG"` (= "GARLICAU" in LE = `0x4741524c49434155` uint64) |
 | 0x08   | 8    | mixed nonce (QPC XORs, see below) |
-| 0x10   | 16   | 16-byte "FNV-1a-style" hash (not standard FNV-1a-128) |
+| 0x10   | 16   | 16-byte token = **first 16 bytes of SHA-256** of the message |
 
-V2 used 8-byte FNV-1a-64 hash output. V2.1 uses **16 bytes** of a
-custom hash, and the hash is **obfuscated** by the launcher in
-`sub_140001fd0` (decompiled as a 6 KiB function with
-`FindHandler<__FrameHandler3>` SEH-based virtualisation — see
-`launcher_v21.md`).
+V2 used 8-byte FNV-1a-64. V2.1 uses the **first 16 bytes of a
+SHA-256** digest over a message that XOR-mixes 32 bytes of key into
+two 128-byte constant blocks (`"6666...\\"`, `data_1400238c0`) and
+wraps the nonce in constants `"UACILRAG" || nonce || 0x4061f358_145c8de0 || "GARLIC3"`.
+The implementation in the launcher `sub_140001fd0`, injector
+`sub_140001960` and DLL `sub_1800019b0` is byte-identical
+(see `launcher_v21.md` / `injector_v21.md`).
 
 The DLL side (V2.1 `sub_180002640`) verifies the **full 16 bytes**
 of the hash (byte-wise XOR over `0x10` bytes), and additionally
@@ -107,8 +110,11 @@ if (stamp == 0 || now == 0 || stamp > now + 1) return false;
 return now - stamp <= 5;                   // ≤5s replay window
 ```
 
-So V2.1's DLL no longer ignores the extra 8 hash bytes — it checks
-them, and it rejects any auth block older than 5 seconds.
+So V2.1's verifier checks **all 16 bytes** of the token (V2 only
+compared its 8-byte FNV-1a), and it rejects any auth block older
+than 5 seconds. The injector's own verifier `sub_140001db0` applies
+the exact same checks, then rebuilds the block with a fresh nonce
+before passing it to the DLL (the pipe block is validation-only).
 
 ## 3. Recovered V2.1 PBKDF2 password (XOR-obfuscated)
 
@@ -167,11 +173,15 @@ V2.1 is a **defensive-hardening + rekey** of V2:
   compiler stamp / minor code changes).
 * Auth protocol upgraded from `--auth-nonce/--auth-token` strings
   to `--auth-handle <hex>` + anonymous pipe (32 B opaque blob).
-* FNV-1a implementation obfuscated via SEH FrameHandler3 trick;
-  output widened to 16 bytes and the "GarlicBridge-V2-20260809"
-  constant removed.
+* **Token hash upgraded from FNV-1a-64 to SHA-256 truncated to
+  16 bytes** (identical impl in launcher/injector/DLL); the
+  "GarlicBridge-V2-20260809" constant was removed and replaced by an
+  XOR-mixed key + `"GARLIC3"`/`"UACILRAG"`/`0x4061f358_145c8de0`
+  constants.
 * **New replay protection**: nonce embeds a Unix-seconds stamp; the
-  DLL verifier rejects auth blocks older than 5 seconds.
+  DLL (and injector) verifiers reject auth blocks older than 5 seconds.
+* The injector **rebuilds the auth block** with a fresh nonce instead
+  of forwarding the pipe-transferred one.
 * New `--no-pause` launcher flag; hardened child spawn with
   proc-thread attribute handle list.
 * All other internals (proxy DLL, EnumWindows, BServer, etc.) are

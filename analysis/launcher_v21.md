@@ -31,7 +31,7 @@ main
 ├── if ブ吉 Island not found → error / prompt
 ├── "3 / 3 "  build auth block + spawn injector
 │      ├── build nonce (QPC ^ tick ^ pid ^ &QPC, then mix bytes)
-│      ├── sub_140001fd0(nonce, &hash)       ← FNV-1a-ish, 16-byte output
+│      ├── sub_140001fd0(nonce, &hash)       ← SHA-256 truncated, 16-byte output
 │      ├── __builtin_strncpy(&buffer, "UACILRAG", 8)
 │      ├── buffer[8..15] = mixed_nonce
 │      ├── buffer[16..31] = hash (16B)
@@ -103,28 +103,35 @@ The DLL's own verifier (see `dll_v21_verifier` note below) recomputes
 the timestamp and rejects any auth block older than **5 seconds** —
 a **replay-protection window** that V2 does not have.
 
-`sub_140001fd0` is the **obfuscated FNV-1a-ish hash**. Its
-decompile is essentially identical to `sub_140001960` in the V2.1
-injector. The 6 KiB function does:
+`sub_140001fd0` computes the auth token as **SHA-256 truncated to
+the first 16 bytes** (NOT an FNV-1a variant, and not a "custom
+hash"). Its decompile is identical to `sub_140001960` in the V2.1
+injector and `sub_1800019b0` in the V2.1 DLL — all three are the
+same function. Structure:
 
 ```c
-// data_14004bc80 and data_140043f70 are 32-byte code snippets
-// that contain small REX-prefixed instructions (mov/lea/xor pairs)
-// in a flat 64-bit array.
-
-// The function XOR-decodes 32 bytes from each snippet with a
-// linear transform (i * 0x49 - 0x59) ^ (i >> 1) and uses SEH
-// (FindHandler<__FrameHandler3>) to execute them as if they were
-// inline x86-64 code.
-
-// The actual code executed is a custom 16-byte-output hash over
-// the 8-byte nonce, initialised with state = 0x4061f358_145c8de0.
-// NOTE: the "GarlicBridge-V2-20260809" constant string is GONE in
-// V2.1 — the hash no longer derives from it (verified: zero hits
-// for "GarlicBridge" in the whole unpacked launcher image).
+// 1) 32-byte "key" from two obfuscated 32-byte constants:
+//      key[i] = data_a[i] ^ data_b[i] ^ (i*0x49 - 0x59) ^ (i >> 1)
+// 2) two 128-byte blocks built from the "6666..." backslash run and
+//    a second constant; their first 32 bytes are XOR-ed with key.
+// 3) message assembly over the 8-byte nonce:
+//      "UACILRAG" || nonce(8) || 0x4061f358_145c8de0 || "GARLIC3"
+//    plus the XOR-ed blocks.
+// 4) SHA-256 compression (the "FindHandler<__FrameHandler3>" calls
+//    are Binary Ninja misidentifying the SHA-256 rounds): standard
+//    initial IV 6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f
+//    9b05688c 1f83d9ab 5be0cd19, 0x80 padding, bit-length <<3, and
+//    big-endian output.
+// 5) *arg2 = first 16 bytes of the digest  -> the auth token.
 ```
 
-The result is a **16-byte hash** (vs V2's 8-byte FNV-1a-64).
+So `0x4061f358_145c8de0` is an **additional input constant (salt)**
+inside the hashed message, NOT a hash state (the real state is the
+standard SHA-256 IV). The `"GarlicBridge-V2-20260809"` constant is
+GONE in V2.1 (zero hits) — replaced by this SHA-256 construction.
+
+The result is a **16-byte token** = SHA-256 truncation (vs V2's
+8-byte FNV-1a-64).
 
 ## 5. Pipe + CreateProcessW
 
@@ -169,8 +176,8 @@ the child working directory — all new in V2.1.
 | License key | `dasuan666` (plain `strcmp`) | **`dasuannb666` via PBKDF2-HMAC-SHA256** (240 000 iters, salt `ab1a8f..352b33`) |
 | Auth data sent to injector | 2× 16-hex strings on CLI | 1× 32-byte block via Windows pipe |
 | Auth CLI arg | `--auth-nonce <hex> --auth-token <hex>` | `--auth-handle <pipe-handle-as-16-hex>` |
-| FNV-1a state | 0x14650fb0739d0383 (plain FNV-1a-64) | 0x4061f358_145c8de0 (obfuscated via SEH) |
-| FNV-1a output size | 8 bytes | 16 bytes |
+| Hash algorithm | FNV-1a-64 (state 0x14650fb0739d0383, prime 0x100000001b3) | **SHA-256 truncated to 16 bytes** (standard IV; 0x4061f358_145c8de0 is an input salt, not state) |
+| Hash output size | 8 bytes | 16 bytes |
 | "GarlicBridge-V2-20260809" const | present, hashed first | **removed** (0 hits) |
 | nonce | `QPC ^ tick<<0x11 ^ pid<<0x20 ^ &QPC` | `PID<<0xb`, plus 32-bit fold + **unix-sec timestamp in high 32 bits** |
 | Replay protection | none | **5-second window enforced in DLL verifier** |

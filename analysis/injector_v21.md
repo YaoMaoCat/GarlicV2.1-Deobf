@@ -19,7 +19,7 @@
     ├── "1 / 3 "  license-key + "2 / 3 " file-exists
     ├── build local auth block
     │   ├── QPC ^ tick ^ pid ^ &QPC  →  nonce
-    │   ├── sub_140001960(nonce, &hash)  ← 16-byte FNV-1a-style
+    │   ├── sub_140001960(nonce, &hash)  ← SHA-256 truncated to 16B
     │   ├── __builtin_strncpy(&buffer, "UACILRAG", 8)
     │   └── buffer:8 = nonce; buffer+16 = hash
     ├── sub_140001db0(&buffer)  ← re-verify locally-generated
@@ -81,10 +81,17 @@ launcher's `sub_140016ea8` and the DLL's `sub_18001dda8`
 This matters because the **DLL verifier rejects any nonce whose
 timestamp is more than 5 seconds old** (replay protection).
 
-`sub_140001db0(&buffer)` verifies:
+`sub_140001db0(&buffer)` verifies the 32-byte block read from the
+pipe — byte-for-byte the same checks as the DLL's `sub_180002640`:
 1. `*buffer == 0x4741524c49434155` (magic)
 2. `sub_140001960(buffer[1])` → expected hash
 3. byte-wise XOR of expected vs `buffer[0x10..0x1f]` must be 0 (16 B)
+4. **replay window**: `nonce>>32 != 0 && now = sub_14000719c() != 0
+   && nonce>>32 <= now+1 && now - (nonce>>32) <= 5` (5 seconds)
+
+If all four pass, the injector **rebuilds the block** (see §3) with a
+fresh nonce it generated itself and forwards that to the DLL — the
+pipe-transferred block is used for validation only, never reused.
 
 ## 4. The XOR-obfuscated PBKDF2 password (new!)
 
@@ -122,10 +129,12 @@ V2.1 PBKDF2 password (32B):
 **This is different from V2's** `4d8a16c3...349`. Two completely
 independent 32-byte keys.
 
-## 5. `sub_140001960` — the obfuscated FNV-1a
+## 5. `sub_140001960` — SHA-256 truncated to 16 bytes
 
-The 16-byte hash output of V2.1 is computed by `sub_140001960`
-(5300 B, complexity 70). Its structure:
+The 16-byte token is computed by `sub_140001960` (5300 B) as
+**SHA-256 truncated to the first 16 bytes** — the exact same
+function as the launcher's `sub_140001fd0` and the DLL's
+`sub_1800019b0`. Structure:
 
 ```c
 // Step 1: XOR-decode 32 bytes from data_140027a80 and data_1400238e0
@@ -136,23 +145,25 @@ for (int64_t i = 0; i < 0x20; i += 1) {
               ^ ((i >> 1) & 0xFF);
 }
 
-// Step 2: Build two SEH frames containing 64-byte buffers
-//         (zmm0 = "6666666666666666\\\\\\\\\\",
-//          zmm1 = data_1400238c0[0x10],
-//          var_120 = "GARLIC3",
-//          var_138 = "UACILRAG")
-//         then process them through FindHandler<__FrameHandler3> SEH
+// Step 2: build the hashed message. Two 128-byte blocks are filled
+//         from the "6666666666666666\\\" run and data_1400238c0,
+//         their first 32 bytes XOR-ed with the decoded key; the
+//         nonce is surrounded by constants:
+//             "UACILRAG" || nonce(8) || 0x4061f358_145c8de0 || "GARLIC3"
+// Step 3: SHA-256 compression — the "FindHandler<__FrameHandler3>"
+//         calls are Binary Ninja misreading the SHA-256 rounds.
+//         Standard IV (6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f
+//         9b05688c 1f83d9ab 5be0cd19), 0x80 padding, bit-length <<3,
+//         big-endian output.
+// Step 4: first 16 bytes of the digest → the token (arg2).
 ```
 
-The strings `"GARLIC3"` and `"6666666666666666\\\\\\\\\\"` are
-**hash constants**, not printable text. The decoded result is a
-`uint64_t[4]` (= 32-byte) state that, after SEH execution, contains
-the 16-byte hash of the input nonce.
+The strings `"GARLIC3"`, `"UACILRAG"` and `"6666666666666666\\\"`
+are **input constants** of the hashed message, not printable text.
+`0x4061f358_145c8de0` is an **input salt constant**, not a hash state.
 
-The exact hash function is custom — **not standard FNV-1a-128**.
-The initial state `0x4061f358_145c8de0` does not match the FNV-1a-128
-offset basis `0x6c62272e07bb0142_62b821756295c58d`, and the mixing
-constants (`"GARLIC3"`, `"666...\\\\"`) are V2.1-specific.
+This is **not FNV-1a**: the SHA-256 IV is the standard one, and the
+token is a 128-bit truncation — far stronger than V2's 64-bit FNV-1a.
 
 ## 6. PBKDF2 / AES-GCM (unchanged from V2)
 
@@ -222,9 +233,9 @@ only checked the launcher-sent block).
 | CLI | `--auth-nonce <hex> --auth-token <hex>` | `--auth-handle <hex16>` |
 | Auth block size | 24 B (8+8+8) | **32 B** (8+8+16) |
 | PBKDF2 password storage | plaintext in `.rdata` | **XOR-obfuscated** (code stubs) |
-| FNV-1a | plain FNV-1a-64 (8B output) | obfuscated FNV-1a-ish (16B output) |
+| Hash | plain FNV-1a-64 (8B output) | **SHA-256 truncated to 16B** (identical impl in launcher/injector/DLL) |
 | Verification passes | once (from launcher) | **twice** (launcher + locally rebuilt) |
-| Replay protection | none | **5-second timestamp window in DLL verifier** |
+| Replay protection | none | **5-second window in injector AND DLL verifier** |
 | Proxy DLL | identical (byte-for-byte to V2) | **new build** (different SHA-256) |
 
 Everything else (EnumWindows "布吉岛" finder, SeDebugPrivilege,
