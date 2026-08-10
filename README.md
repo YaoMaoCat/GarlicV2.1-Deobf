@@ -2,7 +2,7 @@
 
 > **中文版本: [README_CN.md](README_CN.md)**
 
-> **本仓库不是原创项目。**
+> **This is not an original project.**
 >
 > Every C / C++ / PowerShell / CMake file in this tree (everything in
 > `injector/`, `mindll/`, `native/`, `proxy/`, `scripts/`, `tests/`,
